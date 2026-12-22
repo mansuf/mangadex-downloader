@@ -24,6 +24,9 @@ import os
 import time
 import logging
 import re
+import http.client
+import requests
+import urllib3
 from .utils import delete_file
 from .network import Net
 from .errors import HTTPException
@@ -201,16 +204,38 @@ class FileDownloader:
 
             # Begin downloading
             current_size = 0
-            with open(self.file, "ab" if initial_file_sizes else "wb") as writer:
-                while True:
-                    chunk = resp.raw.read(self.chunk_size)
-                    current_size += len(chunk)
-                    self.on_read(chunk)
-                    if not chunk:
-                        break
-                    writer.write(chunk)
-                    writer.flush()
-                    self._update_progress_bar(len(chunk))
+            try:
+                with open(self.file, "ab" if initial_file_sizes else "wb") as writer:
+                    while True:
+                        chunk = resp.raw.read(self.chunk_size)
+                        current_size += len(chunk)
+                        self.on_read(chunk)
+                        if not chunk:
+                            break
+                        writer.write(chunk)
+                        writer.flush()
+                        self._update_progress_bar(len(chunk))
+            except (
+                requests.exceptions.RequestException,
+                urllib3.exceptions.HTTPError,
+                http.client.HTTPException,
+                OSError,
+            ) as e:
+                # The connection was broken while reading the response body,
+                # e.g. urllib3 raises ProtocolError (IncompleteRead) when the
+                # server closes the connection before Content-Length bytes
+                # arrived. Keep the partial file and retry, the next attempt
+                # resumes the download with a Range request. See #167
+                error = e
+
+            if error is not None:
+                resp.close()
+                self.cleanup()
+                pbm.logger.warning(
+                    "File download was interrupted, "
+                    f"restarting download... (attempt: {attempt}): {error}"
+                )
+                continue
 
             # See #14
             # Download is not finished but marked as "finished"
